@@ -15,10 +15,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ ubuntu-latest, windows-latest ]
+        os: [ ubuntu-latest, windows-latest, macos-latest ]
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo build --workspace --all-features
       - run: cargo test --workspace --all-features
+      - name: OS keystore compatibility (keyring 3 <-> 4)
+        if: runner.os != 'Linux'
+        run: cargo test -p seedstore --all-features keystore_compat -- --ignored
       - run: cargo clippy --workspace --all-features -- -D warnings
