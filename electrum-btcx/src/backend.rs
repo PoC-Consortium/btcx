@@ -237,51 +237,239 @@ fn electrum_reconnects(err: &electrum_client::Error) -> bool {
     )
 }
 
-/// Accept-any-certificate verifier that still advertises the provider's REAL
-/// signature schemes (a correct ClientHello). Electrum-ecosystem convention:
-/// most public servers are self-signed — often X.509 v1, which strict rustls
-/// verification rejects outright ("UnsupportedCertVersion"). TLS is transport
-/// privacy here, NOT server authentication — that job belongs to the genesis
-/// check, the server.version capability handshake, and multi-server
-/// cross-checks of the chain data itself.
+/// Authenticate possession of the certificate key and pin that certificate
+/// per endpoint. First contact is TOFU; a changed certificate fails closed.
 #[derive(Debug)]
-struct AcceptAnyServerCert {
-    schemes: Vec<rustls::SignatureScheme>,
+struct PinnedServerCert {
+    provider: std::sync::Arc<rustls::crypto::CryptoProvider>,
+    path: std::path::PathBuf,
+    ca: std::sync::Arc<rustls::client::WebPkiServerVerifier>,
+    self_signed: std::sync::atomic::AtomicBool,
 }
 
-impl rustls::client::danger::ServerCertVerifier for AcceptAnyServerCert {
+impl PinnedServerCert {
+    fn remember_ca(&self) -> std::result::Result<(), rustls::Error> {
+        use std::io::Write;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options
+            .open(&self.path)
+            .map_err(|e| rustls::Error::General(e.to_string()))?;
+        file.write_all(b"ca")
+            .map_err(|e| rustls::Error::General(e.to_string()))?;
+        file.sync_all()
+            .map_err(|e| rustls::Error::General(e.to_string()))
+    }
+
+    fn pin(
+        &self,
+        cert: &rustls::pki_types::CertificateDer<'_>,
+    ) -> std::result::Result<(), rustls::Error> {
+        use bitcoin::hashes::{sha256, Hash};
+        use std::io::Write;
+        let fingerprint = sha256::Hash::hash(cert.as_ref()).to_string();
+        let err = |e| rustls::Error::General(format!("TLS certificate pin: {e}"));
+        match std::fs::read_to_string(&self.path) {
+            Ok(pin) if pin == fingerprint => return Ok(()),
+            Ok(_) => {
+                return Err(err(
+                    "certificate changed; verify the server before replacing its pin".to_string(),
+                ))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(err(e.to_string())),
+        }
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&self.path) {
+            Ok(mut file) => {
+                file.write_all(fingerprint.as_bytes())
+                    .map_err(|e| err(e.to_string()))?;
+                file.sync_all().map_err(|e| err(e.to_string()))?;
+                Ok(())
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let pin = std::fs::read_to_string(&self.path).map_err(|e| err(e.to_string()))?;
+                if pin == fingerprint {
+                    Ok(())
+                } else {
+                    Err(err("concurrent certificate pin mismatch".to_string()))
+                }
+            }
+            Err(e) => Err(err(e.to_string())),
+        }
+    }
+}
+
+impl rustls::client::danger::ServerCertVerifier for PinnedServerCert {
     fn verify_server_cert(
         &self,
-        _end_entity: &rustls::pki_types::CertificateDer,
-        _intermediates: &[rustls::pki_types::CertificateDer],
-        _server_name: &rustls::pki_types::ServerName,
-        _ocsp_response: &[u8],
-        _now: rustls::pki_types::UnixTime,
+        end_entity: &rustls::pki_types::CertificateDer,
+        intermediates: &[rustls::pki_types::CertificateDer],
+        server_name: &rustls::pki_types::ServerName,
+        ocsp_response: &[u8],
+        now: rustls::pki_types::UnixTime,
     ) -> std::result::Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        Ok(rustls::client::danger::ServerCertVerified::assertion())
+        use std::sync::atomic::Ordering;
+        self.self_signed.store(false, Ordering::Relaxed);
+        match self
+            .ca
+            .verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)
+        {
+            Ok(valid) => Ok(valid), // normal CA renewal/rotation needs no pin reset
+            Err(ca_error) => {
+                let (_, cert) =
+                    x509_parser::parse_x509_certificate(end_entity.as_ref()).map_err(|_| {
+                        rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding)
+                    })?;
+                if cert.subject() != cert.issuer()
+                    || cert.verify_signature(None).is_err()
+                    || !intermediates.is_empty()
+                {
+                    return Err(ca_error);
+                }
+                // Validate name and validity against the explicitly self-issued
+                // trust anchor. Persist only after handshake proof of possession.
+                let mut roots = rustls::RootCertStore::empty();
+                roots.add(end_entity.clone().into_owned()).map_err(|_| {
+                    rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding)
+                })?;
+                let verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
+                    std::sync::Arc::new(roots),
+                    self.provider.clone(),
+                )
+                .build()
+                .map_err(|e| rustls::Error::General(e.to_string()))?;
+                let valid = verifier.verify_server_cert(
+                    end_entity,
+                    &[],
+                    server_name,
+                    ocsp_response,
+                    now,
+                )?;
+                self.self_signed.store(true, Ordering::Relaxed);
+                Ok(valid)
+            }
+        }
     }
-
     fn verify_tls12_signature(
         &self,
-        _message: &[u8],
-        _cert: &rustls::pki_types::CertificateDer<'_>,
-        _dss: &rustls::DigitallySignedStruct,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
     ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        let valid = rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )?;
+        if self.self_signed.load(std::sync::atomic::Ordering::Relaxed) {
+            self.pin(cert)?;
+        } else {
+            self.remember_ca()?;
+        }
+        Ok(valid)
     }
-
     fn verify_tls13_signature(
         &self,
-        _message: &[u8],
-        _cert: &rustls::pki_types::CertificateDer<'_>,
-        _dss: &rustls::DigitallySignedStruct,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
     ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        let valid = rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )?;
+        if self.self_signed.load(std::sync::atomic::Ordering::Relaxed) {
+            self.pin(cert)?;
+        } else {
+            self.remember_ca()?;
+        }
+        Ok(valid)
     }
-
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        self.schemes.clone()
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
     }
+}
+
+/// Pin management takes an Electrum ssl:// endpoint, never an arbitrary file path.
+pub fn manage_tls_pin(endpoint: &str, forget: bool) -> Result<Value> {
+    let addr = endpoint
+        .strip_prefix("ssl://")
+        .context("TLS pin endpoint must start with ssl://")?;
+    anyhow::ensure!(
+        !addr.contains('/') && addr.rsplit_once(':').is_some(),
+        "expected ssl://host:port"
+    );
+    let path = tls_pin_path(addr)?;
+    let fingerprint = match std::fs::read_to_string(&path) {
+        Ok(value) => Some(value),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e.into()),
+    };
+    if forget && fingerprint.is_some() {
+        std::fs::remove_file(&path)?;
+    }
+    Ok(
+        serde_json::json!({"endpoint": endpoint, "fingerprint": fingerprint, "forgotten": forget,
+        "trust": "CA roots first; TOFU only for self-signed servers"}),
+    )
+}
+
+/// The directory a host application chose for its TLS certificate pins
+/// (see [`set_tls_pin_dir`]).
+static TLS_PIN_DIR: std::sync::RwLock<Option<std::path::PathBuf>> = std::sync::RwLock::new(None);
+
+/// Keep this process's TLS certificate pins in `dir` — call once at startup,
+/// before the first `ssl://` connection. Without it the pins live in
+/// `PACT_TLS_PIN_DIR`, else `<user profile>/.pact/tls-pins`.
+pub fn set_tls_pin_dir(dir: impl Into<std::path::PathBuf>) {
+    *TLS_PIN_DIR.write().unwrap_or_else(|e| e.into_inner()) = Some(dir.into());
+}
+
+fn tls_pin_path(addr: &str) -> Result<std::path::PathBuf> {
+    use bitcoin::hashes::{sha256, Hash};
+    let configured = TLS_PIN_DIR
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .or_else(|| std::env::var_os("PACT_TLS_PIN_DIR").map(std::path::PathBuf::from));
+    let pin_dir = match configured {
+        Some(dir) => dir,
+        None => std::path::PathBuf::from(
+            std::env::var_os("USERPROFILE")
+                .or_else(|| std::env::var_os("HOME"))
+                .context("no user profile for TLS certificate pins")?,
+        )
+        .join(".pact")
+        .join("tls-pins"),
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&pin_dir)?;
+    }
+    #[cfg(not(unix))]
+    std::fs::create_dir_all(&pin_dir)?;
+    Ok(pin_dir.join(sha256::Hash::hash(addr.to_ascii_lowercase().as_bytes()).to_string()))
 }
 
 /// Dial `host:port` with retry — the transport half of both Electrum
@@ -328,7 +516,7 @@ fn tcp_connect_with_retry(
 }
 
 /// Connect `host:port` over TLS with SNI, a full signature-scheme list, and
-/// the accept-any verifier above, and hand the stream to the crate's
+/// the persistent certificate-pin verifier above, and hand the stream to the crate's
 /// `RawClient` (its `From<StreamOwned<…>>` impl).
 fn connect_electrum_ssl(
     addr: &str,
@@ -344,14 +532,24 @@ fn connect_electrum_ssl(
     let provider = rustls::crypto::CryptoProvider::get_default()
         .cloned()
         .unwrap_or_else(|| std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
-    let schemes = provider
-        .signature_verification_algorithms
-        .supported_schemes();
+    let path = tls_pin_path(addr)?;
+    let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let ca = rustls::client::WebPkiServerVerifier::builder_with_provider(
+        std::sync::Arc::new(roots),
+        provider.clone(),
+    )
+    .build()?;
+    let verifier = PinnedServerCert {
+        provider: provider.clone(),
+        path,
+        ca,
+        self_signed: std::sync::atomic::AtomicBool::new(false),
+    };
     let config = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .context("rustls protocol versions")?
         .dangerous()
-        .with_custom_certificate_verifier(std::sync::Arc::new(AcceptAnyServerCert { schemes }))
+        .with_custom_certificate_verifier(std::sync::Arc::new(verifier))
         .with_no_client_auth();
     let name = rustls::pki_types::ServerName::try_from(host.to_string())
         .with_context(|| format!("invalid Electrum server name {host:?}"))?;
@@ -599,7 +797,13 @@ impl ElectrumBackend {
             vec![electrum_client::Param::String(txid.into())],
         )?;
         let bytes = hex::decode(hex_tx.as_str().context("transaction.get: non-string")?)?;
-        bitcoin::consensus::encode::deserialize(&bytes).context("transaction.get: bad tx")
+        let tx: Transaction =
+            bitcoin::consensus::encode::deserialize(&bytes).context("transaction.get: bad tx")?;
+        anyhow::ensure!(
+            tx.compute_txid().to_string() == txid,
+            "transaction.get: returned txid mismatch"
+        );
+        Ok(tx)
     }
 
     /// (block hash hex, header timestamp) at `height` — raw header bytes
@@ -671,9 +875,16 @@ impl ElectrumBackend {
         let results = self.raw_batch_calls("batch transaction.get", calls)?;
         results
             .iter()
-            .map(|hex_tx| {
+            .zip(txids)
+            .map(|(hex_tx, txid)| {
                 let bytes = hex::decode(hex_tx.as_str().context("transaction.get: non-string")?)?;
-                bitcoin::consensus::encode::deserialize(&bytes).context("transaction.get: bad tx")
+                let tx: Transaction = bitcoin::consensus::encode::deserialize(&bytes)
+                    .context("transaction.get: bad tx")?;
+                anyhow::ensure!(
+                    tx.compute_txid().to_string() == *txid,
+                    "transaction.get: returned txid mismatch"
+                );
+                Ok(tx)
             })
             .collect()
     }
@@ -1136,5 +1347,191 @@ mod fee_conversion_tests {
         assert_eq!(kvb_to_vb_round(9873), 10);
         // Sub-relay dust rounds to 0 — callers clamp to ≥ 1 / the coin floor.
         assert_eq!(kvb_to_vb_round(40), 0);
+    }
+}
+
+#[cfg(test)]
+mod pin_tests {
+    use super::*;
+
+    fn tls_roundtrip(
+        cert: &rcgen::Certificate,
+        key: &rcgen::KeyPair,
+        verifier: std::sync::Arc<PinnedServerCert>,
+        name: &str,
+    ) -> bool {
+        use std::io::{Read, Write};
+        let provider = verifier.provider.clone();
+        let server = rustls::ServerConfig::builder_with_provider(provider.clone())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert.der().clone()],
+                rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
+            )
+            .unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let thread = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+                .unwrap();
+            let mut tls = rustls::StreamOwned::new(
+                rustls::ServerConnection::new(std::sync::Arc::new(server)).unwrap(),
+                stream,
+            );
+            let mut byte = [0];
+            if tls.read_exact(&mut byte).is_ok() {
+                let _ = tls.write_all(&byte);
+            }
+        });
+        let client = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(verifier)
+            .with_no_client_auth();
+        let stream = std::net::TcpStream::connect(address).unwrap();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+            .unwrap();
+        let mut tls = rustls::StreamOwned::new(
+            rustls::ClientConnection::new(
+                std::sync::Arc::new(client),
+                rustls::pki_types::ServerName::try_from(name.to_string()).unwrap(),
+            )
+            .unwrap(),
+            stream,
+        );
+        let result = tls.write_all(&[7]).and_then(|_| {
+            let mut byte = [0];
+            tls.read_exact(&mut byte)
+        });
+        thread.join().unwrap();
+        if let Err(ref e) = result {
+            eprintln!("TLS test rejection: {e}");
+        }
+        result.is_ok()
+    }
+
+    fn test_verifier(
+        path: std::path::PathBuf,
+        root: &rcgen::Certificate,
+    ) -> std::sync::Arc<PinnedServerCert> {
+        let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(root.der().clone()).unwrap();
+        std::sync::Arc::new(PinnedServerCert {
+            path,
+            provider: provider.clone(),
+            ca: rustls::client::WebPkiServerVerifier::builder_with_provider(
+                std::sync::Arc::new(roots),
+                provider,
+            )
+            .build()
+            .unwrap(),
+            self_signed: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    #[test]
+    fn ca_rotation_works_and_cannot_downgrade_to_self_signed() {
+        let mut params = rcgen::CertificateParams::new(vec![]).unwrap();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let root = params.self_signed(&ca_key).unwrap();
+        let issuer = rcgen::Issuer::new(params, ca_key);
+        let path = std::env::temp_dir().join(format!("pact-ca-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let verifier = test_verifier(path.clone(), &root);
+        for _ in 0..2 {
+            let key = rcgen::KeyPair::generate().unwrap();
+            let leaf = rcgen::CertificateParams::new(vec!["localhost".into()])
+                .unwrap()
+                .signed_by(&key, &issuer)
+                .unwrap();
+            assert!(tls_roundtrip(&leaf, &key, verifier.clone(), "localhost"));
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "ca");
+        let rogue = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        assert!(!tls_roundtrip(
+            &rogue.cert,
+            &rogue.signing_key,
+            verifier,
+            "localhost"
+        ));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn self_signed_rotation_needs_reset_and_wrong_name_never_pins() {
+        let root = rcgen::generate_simple_self_signed(vec!["unused-root".into()]).unwrap();
+        let path = std::env::temp_dir().join(format!("pact-selfsigned-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let verifier = test_verifier(path.clone(), &root.cert);
+        let first = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        assert!(!tls_roundtrip(
+            &first.cert,
+            &first.signing_key,
+            verifier.clone(),
+            "wrong.example"
+        ));
+        assert!(!path.exists());
+        assert!(tls_roundtrip(
+            &first.cert,
+            &first.signing_key,
+            verifier.clone(),
+            "localhost"
+        ));
+        let renewed = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        assert!(!tls_roundtrip(
+            &renewed.cert,
+            &renewed.signing_key,
+            verifier.clone(),
+            "localhost"
+        ));
+        std::fs::remove_file(&path).unwrap(); // authenticated tlspin forget performs this reset
+        assert!(tls_roundtrip(
+            &renewed.cert,
+            &renewed.signing_key,
+            verifier,
+            "localhost"
+        ));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn pin_survives_recreation_and_rejects_changed_certificate() {
+        let path = std::env::temp_dir().join(format!(
+            "pact-test-pin-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let verifier = || PinnedServerCert {
+            provider: std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
+            path: path.clone(),
+            ca: rustls::client::WebPkiServerVerifier::builder_with_provider(
+                std::sync::Arc::new(rustls::RootCertStore::from_iter(
+                    webpki_roots::TLS_SERVER_ROOTS.iter().cloned(),
+                )),
+                std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
+            )
+            .build()
+            .unwrap(),
+            self_signed: std::sync::atomic::AtomicBool::new(true),
+        };
+        let cert = rustls::pki_types::CertificateDer::from(vec![1, 2, 3]);
+        verifier().pin(&cert).unwrap();
+        verifier().pin(&cert).unwrap();
+        assert!(verifier()
+            .pin(&rustls::pki_types::CertificateDer::from(vec![9, 8, 7]))
+            .is_err());
+        verifier().pin(&cert).unwrap();
+        std::fs::remove_file(path).unwrap();
     }
 }

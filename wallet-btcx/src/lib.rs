@@ -32,6 +32,11 @@
 //!
 //! [`ChainParams::header_hash`]: params_btcx::params::ChainParams::header_hash
 
+// bdk_wallet 3.2 deprecates wallet-held keys (`LoadParams::extract_keys`,
+// `Wallet::sign`) in favour of caller-owned signers. Both still work in 3.x;
+// moving to `Wallet::sign_with_signers` is a follow-up before bdk 4.
+#![allow(deprecated)]
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -689,7 +694,7 @@ impl BdkWalletBackend {
             // Drop the phantom from the canonical set — this is what frees its
             // inputs — and unmark the change derivation index for reuse.
             entry.wallet.apply_evicted_txs([(txid, now_ts())]);
-            entry.wallet.cancel_tx(&tx);
+            release_tx_addresses(&mut entry.wallet, &tx);
             Ok(())
         })
     }
@@ -998,6 +1003,17 @@ fn wallet_activity(entry: &WalletEntry) -> Vec<WalletTxInfo> {
         )
     });
     out
+}
+
+/// bdk 3 removed `Wallet::cancel_tx`; this is its body: free the change
+/// address a never-broadcast tx reserved (`unmark_used` leaves an index
+/// alone when a tracked tx really uses it).
+fn release_tx_addresses(wallet: &mut bdk_wallet::Wallet, tx: &bitcoin::Transaction) {
+    for txout in &tx.output {
+        if let Some((keychain, index)) = wallet.derivation_of_spk(txout.script_pubkey.clone()) {
+            wallet.unmark_used(keychain, index);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1312,7 +1328,7 @@ mod tests {
         // canonical set + unmark the change index): the inputs are spendable
         // again and the phantom leaves the activity feed.
         entry.wallet.apply_evicted_txs([(built_txid, 3_000)]);
-        entry.wallet.cancel_tx(&built);
+        release_tx_addresses(&mut entry.wallet, &built);
         assert_eq!(
             entry.wallet.balance().trusted_spendable().to_sat(),
             100_000,
