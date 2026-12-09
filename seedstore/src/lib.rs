@@ -678,3 +678,44 @@ mod format_stability {
         assert!(decrypt_v2("00", "00", &[7u8; 32]).is_err());
     }
 }
+
+/// Touches the REAL OS keystore (throwaway entries, removed again), so it is
+/// `#[ignore]`d: CI runs it explicitly on Windows and macOS.
+#[cfg(all(test, feature = "os-keyring", any(windows, target_os = "macos")))]
+mod keystore_compat {
+    use super::*;
+
+    const MNEMONIC: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+
+    /// A no-passphrase seed whose machine key was stored by keyring 3 must
+    /// keep opening, and a key stored now must be readable by keyring 3
+    /// (a user going back one release).
+    #[test]
+    #[ignore = "writes to the real OS keystore; run explicitly"]
+    fn machine_keys_survive_the_keyring_upgrade_both_ways() {
+        // Old release wrote the key; this build reads the seed.
+        let key_id = hex::encode(random_bytes::<8>());
+        let key = random_bytes::<32>();
+        let old = keyring_v3::Entry::new(KEYRING_SERVICE, &key_id).unwrap();
+        old.set_password(&hex::encode(key)).unwrap();
+        let line = encrypt_v2(SEED_V2_KEYRING, Some(&key_id), &key, MNEMONIC).unwrap();
+        let mut parts = line.trim().split(':');
+        let (_magic, id, nonce, ct) = (
+            parts.next().unwrap(),
+            parts.next().unwrap(),
+            parts.next().unwrap(),
+            parts.next().unwrap(),
+        );
+        let read = keyring_get(id).and_then(|k| decrypt_v2(nonce, ct, &k));
+        let _ = old.delete_credential();
+        assert_eq!(read.unwrap(), MNEMONIC);
+
+        // This build writes the key; the old release reads it.
+        let (key_id, key) = keyring_put_new().unwrap();
+        let old = keyring_v3::Entry::new(KEYRING_SERVICE, &key_id).unwrap();
+        let seen = old.get_password();
+        let _ = old.delete_credential();
+        assert_eq!(seen.unwrap(), hex::encode(key));
+        assert!(keyring_get(&key_id).is_err(), "test entry removed");
+    }
+}

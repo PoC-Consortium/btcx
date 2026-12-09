@@ -29,3 +29,6 @@ serde = { workspace = true }
 # Linux always takes the obfuscation fallback instead of a fragile dbus dep.
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 keyring = { workspace = true, optional = true }
+
+[target.'cfg(any(windows, target_os = "macos"))'.dev-dependencies]
+keyring-v3 = { workspace = true }
