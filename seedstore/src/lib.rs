@@ -198,8 +198,7 @@ impl SeedStore {
             n => bail!("seed length must be 12 or 24 words, not {n}"),
         };
         let mut entropy = [0u8; 32];
-        use rand::RngCore;
-        rand::thread_rng().fill_bytes(&mut entropy[..bytes]);
+        rand::fill(&mut entropy[..bytes]);
         Ok(bip39::Mnemonic::from_entropy(&entropy[..bytes])?.to_string())
     }
 
@@ -316,9 +315,8 @@ fn keyring_enabled() -> bool {
 }
 
 fn random_bytes<const N: usize>() -> [u8; N] {
-    use rand::RngCore;
     let mut b = [0u8; N];
-    rand::thread_rng().fill_bytes(&mut b);
+    rand::fill(&mut b[..]);
     b
 }
 
@@ -337,9 +335,9 @@ fn encrypt_v2(magic: &str, key_id: Option<&str>, key: &[u8; 32], mnemonic: &str)
 
 fn decrypt_v2(nonce_hex: &str, ct_hex: &str, key: &[u8; 32]) -> Result<String> {
     let cipher = ChaCha20Poly1305::new(key.into());
-    let nonce = hex::decode(nonce_hex)?;
+    let nonce = nonce_bytes(nonce_hex)?;
     let pt = cipher
-        .decrypt(nonce.as_slice().into(), hex::decode(ct_hex)?.as_slice())
+        .decrypt((&nonce).into(), hex::decode(ct_hex)?.as_slice())
         .map_err(|_| anyhow::anyhow!("seed decryption failed"))?;
     String::from_utf8(pt).context("decrypted seed is not UTF-8")
 }
@@ -412,9 +410,17 @@ fn write_seed_atomic(seed_path: &Path, contents: &str) -> Result<()> {
         .with_context(|| format!("installing seed at {}", seed_path.display()))
 }
 
+/// The 12-byte AEAD nonce of a seed file (a malformed one is an error, not
+/// a panic).
+fn nonce_bytes(hex_nonce: &str) -> Result<[u8; 12]> {
+    hex::decode(hex_nonce)?
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("malformed seed file: bad nonce length"))
+}
+
 fn derive_key(passphrase: &str, salt: &[u8]) -> Result<[u8; 32]> {
     let mut key = [0u8; 32];
-    let params = scrypt::Params::new(SCRYPT_LOG_N, 8, 1, 32)
+    let params = scrypt::Params::new(SCRYPT_LOG_N, 8, 1)
         .map_err(|e| anyhow::anyhow!("scrypt params: {e}"))?;
     scrypt::scrypt(passphrase.as_bytes(), salt, &params, &mut key)
         .map_err(|e| anyhow::anyhow!("scrypt key derivation: {e}"))?;
@@ -424,10 +430,8 @@ fn derive_key(passphrase: &str, salt: &[u8]) -> Result<[u8; 32]> {
 fn encrypt_seed(mnemonic: &str, passphrase: &str) -> Result<String> {
     let mut salt = [0u8; 16];
     let mut nonce = [0u8; 12];
-    use rand::RngCore;
-    let mut rng = rand::thread_rng();
-    rng.fill_bytes(&mut salt);
-    rng.fill_bytes(&mut nonce);
+    rand::fill(&mut salt[..]);
+    rand::fill(&mut nonce[..]);
     let key = derive_key(passphrase, &salt)?;
     let cipher = ChaCha20Poly1305::new((&key).into());
     let ciphertext = cipher
@@ -454,9 +458,9 @@ fn decrypt_seed(line: &str, passphrase: &str) -> Result<String> {
     }
     let key = derive_key(passphrase, &hex::decode(salt)?)?;
     let cipher = ChaCha20Poly1305::new((&key).into());
-    let nonce = hex::decode(nonce)?;
+    let nonce = nonce_bytes(nonce)?;
     let plaintext = cipher
-        .decrypt(nonce.as_slice().into(), hex::decode(ciphertext)?.as_slice())
+        .decrypt((&nonce).into(), hex::decode(ciphertext)?.as_slice())
         .map_err(|_| anyhow::anyhow!("seed decryption failed — wrong passphrase?"))?;
     String::from_utf8(plaintext).context("decrypted seed is not UTF-8")
 }
@@ -646,5 +650,31 @@ mod tests {
         assert_eq!(reopened.mnemonic().unwrap(), seed_a);
         std::fs::remove_dir_all(&dir_a).ok();
         std::fs::remove_dir_all(&dir_b).ok();
+    }
+}
+
+#[cfg(test)]
+mod format_stability {
+    use super::*;
+
+    const MNEMONIC: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+
+    /// Seed files written by the previous crypto stack (scrypt 0.11,
+    /// chacha20poly1305 0.10) must keep decrypting: these are real outputs
+    /// captured before the dependency update.
+    #[test]
+    fn decrypts_seed_files_written_before_the_crypto_update() {
+        let v1 = "PACTSEEDv1:6d3ff7f46b025ac1dd2e1f6900cadd8d:21644a9394c300e033dae634:7c6b346c7fe1b0780cfdec2de1f7e1e2c19507e0df348591dc99978a462671ffd9f947cf98b3e7b67fec1cf2cf97bd01472617be9f2eb4f4640d17fb996ed0e9a1ac1f19c1c89e6bf5b1c53c562fc961baa4b7238a9d9da4097838e7377d312dcafdcc0a41846aa27d85c70f15";
+        assert_eq!(decrypt_seed(v1, "correct horse").unwrap(), MNEMONIC);
+        assert!(decrypt_seed(v1, "wrong").is_err());
+
+        let nonce = "f73d54aa5f59ca0208ed8ab0";
+        let ct = "c81ccce91239f9adf86d34a48e73ee73bfd818d87c95de905b59ec2753c4ecbf7ecab6e97ed25ec115298331909d73a6bab424112ee9c2c53078fcb88b9eb27ab4fe5cfd8285815e33afe23dacd37fe624838fe2c976ff63614984045f17cc43512525f3d4f3aeb0330b49bebd";
+        assert_eq!(decrypt_v2(nonce, ct, &[7u8; 32]).unwrap(), MNEMONIC);
+    }
+
+    #[test]
+    fn malformed_nonce_is_an_error() {
+        assert!(decrypt_v2("00", "00", &[7u8; 32]).is_err());
     }
 }

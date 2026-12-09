@@ -1,7 +1,7 @@
 //! Electrum connection layer for Bitcoin and Bitcoin PoCX (BTCX).
 //!
 //! - [`backend`] — [`ElectrumBackend`]: one lazy, self-healing connection
-//!   per server (`tcp://` / `ssl://` with an accept-any-cert verifier),
+//!   per server (`tcp://` / `ssl://` with persistent trust-on-first-use certificate pins),
 //!   batched scripthash reads, raw-header handling via
 //!   `params_btcx::params::ChainParams::header_hash` (Bitcoin PoCX 286-byte
 //!   headers never meet `electrum-client`'s Bitcoin-typed header API), fee
@@ -15,7 +15,7 @@
 //!
 //! All backend data is an untrusted hint: callers verify scripts and
 //! amounts against locally reconstructed bytes. A lying server can withhold
-//! or delay, never steal.
+//! or delay. Settlement safety also depends on the caller's configured chain-view trust model.
 
 pub mod backend;
 pub mod server_health;
