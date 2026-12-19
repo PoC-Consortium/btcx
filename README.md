@@ -57,3 +57,17 @@ Electrum boundary.
 
 Extracted at satchel `fa169fc` (post v0.1.0-rc12). See
 `../MIGRATION-PLAN.md` (local) for the full migration plan.
+
+## Feature `legacy-chains`
+
+Off by default. Adds two mechanisms for chains without SegWit or with merged
+mining, on `chain-params`, `chain-keys`, `chain-electrum` and `chain-wallet`:
+
+- `HeaderFormat::AuxPow` — headers that carry a variable-length merged-mining
+  proof after the 80-byte base (Dogecoin family).
+- `DescriptorKind::Bip44` — a legacy P2PKH wallet (`pkh(.../44'/coin'/0'/…)`).
+
+Always available, and inert for chains that do not set them: base58
+addresses (`p2pkh_address`, `p2sh_address`, base58-only chains with an empty
+HRP) and `ChainParams::dust_floor_sat`, which the wallet honours when it
+builds, sweeps or bumps a transaction.

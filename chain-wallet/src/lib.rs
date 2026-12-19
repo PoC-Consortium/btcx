@@ -85,12 +85,67 @@ fn spk_to_address(params: &ChainParams, spk: &ScriptBuf) -> Result<String> {
     } else if spk.is_p2wpkh() {
         let hrp = bech32::Hrp::parse(params.bech32_hrp)?;
         Ok(bech32::segwit::encode_v0(hrp, &spk.as_bytes()[2..])?)
+    } else if spk.is_p2pkh() {
+        // BIP-44 keychains (Pepecoin/Dogecoin) — base58check with
+        // the chain's P2PKH prefix.
+        let hash: [u8; 20] = spk.as_bytes()[3..23].try_into().expect("P2PKH hash160");
+        use bitcoin::hashes::Hash;
+        Ok(params.p2pkh_address(&bitcoin::PubkeyHash::from_byte_array(hash)))
     } else {
         anyhow::bail!(
-            "wallet keychain script is neither P2TR nor P2WPKH: {}",
+            "wallet keychain script is neither P2TR, P2WPKH nor P2PKH: {}",
             hex::encode(spk.as_bytes())
         )
     }
+}
+
+/// Build (unsigned) a spend of `amount_sat` to `spk` that never
+/// creates an output below `floor` — the chain's dust floor (Pepecoin/
+/// Dogecoin: 0.01 coin; their nodes demand an extra 0.01 fee per smaller
+/// output and reject outputs under 0.001). bdk only knows Core's per-script
+/// dust (546 sat for P2PKH), so a change output under the floor is folded
+/// into the fee and the tx rebuilt; bdk then drops the zero change. With
+/// `floor == 0` this is exactly the upstream single build.
+fn build_with_dust_floor(
+    entry: &mut WalletEntry,
+    spk: &ScriptBuf,
+    amount_sat: u64,
+    feerate: FeeRate,
+    sequence: Sequence,
+    unspendable: &[OutPoint],
+    floor: u64,
+) -> Result<Psbt> {
+    anyhow::ensure!(
+        amount_sat >= floor,
+        "amount {amount_sat} is below this chain's minimum output of {floor}"
+    );
+    let mut fee_absolute: Option<Amount> = None;
+    for _ in 0..3 {
+        let mut builder = entry.wallet.build_tx();
+        builder
+            .add_recipient(spk.clone(), Amount::from_sat(amount_sat))
+            .set_exact_sequence(sequence)
+            .unspendable(unspendable.to_vec());
+        match fee_absolute {
+            Some(fee) => builder.fee_absolute(fee),
+            None => builder.fee_rate(feerate),
+        };
+        let psbt = builder.finish().map_err(|e| anyhow!("building tx: {e}"))?;
+        let small_change = psbt
+            .unsigned_tx
+            .output
+            .iter()
+            .find(|o| &o.script_pubkey != spk && o.value.to_sat() < floor)
+            .map(|o| o.value);
+        match small_change {
+            Some(change) => {
+                let fee = psbt.fee().map_err(|e| anyhow!("fee of built tx: {e}"))?;
+                fee_absolute = Some(fee + change);
+            }
+            None => return Ok(psbt),
+        }
+    }
+    anyhow::bail!("could not build a spend without a below-minimum change output")
 }
 
 /// The wallet's balance split into bdk's four classes (sats). For DISPLAY —
@@ -430,13 +485,15 @@ impl BdkWalletBackend {
         } else {
             Vec::new()
         };
-        let mut builder = entry.wallet.build_tx();
-        builder
-            .add_recipient(spk, Amount::from_sat(amount_sat))
-            .fee_rate(feerate)
-            .set_exact_sequence(sequence)
-            .unspendable(unspendable);
-        let mut psbt = builder.finish().map_err(|e| anyhow!("building tx: {e}"))?;
+        let mut psbt = build_with_dust_floor(
+            entry,
+            &spk,
+            amount_sat,
+            feerate,
+            sequence,
+            &unspendable,
+            self.params.dust_floor_sat,
+        )?;
         self.finalize(entry, &mut psbt)?;
         psbt.extract_tx().map_err(|e| anyhow!("extracting tx: {e}"))
     }
@@ -593,6 +650,15 @@ impl BdkWalletBackend {
             let mut psbt = builder
                 .finish()
                 .map_err(|e| anyhow!("building sweep: {e}"))?;
+            // The single swept output must clear the chain's floor.
+            let floor = self.params.dust_floor_sat;
+            anyhow::ensure!(
+                psbt.unsigned_tx
+                    .output
+                    .iter()
+                    .all(|o| o.value.to_sat() >= floor),
+                "the swept amount after fees is below this chain's minimum output of {floor}"
+            );
             self.finalize(entry, &mut psbt)?;
             let tx = psbt
                 .extract_tx()
@@ -862,35 +928,43 @@ impl BdkWalletBackend {
         // lands below the node's fractional Rule-4 minimum — the same idiom the
         // send path uses, ceil'd here because this feeds an RBF acceptance check.
         let feerate = FeeRate::from_sat_per_kwu(feerate_sat_kvb.div_ceil(4));
-        let txid = self.with_synced_wallet(|entry| {
-            // Descendant belt (2026-08-09 post-mortem; Core's `bumpfee`
-            // refuses identically): replacing a tx invalidates every child
-            // chained on its outputs — an own wallet tx among them would be
-            // orphaned outright, so refuse. bdk's `build_fee_bump` does not
-            // check this itself. Phrase matches Core ("descendants in the
-            // wallet") so callers classify both backends the same way.
-            let children = wallet_descendants(entry, txid);
-            anyhow::ensure!(
-                children.is_empty(),
-                "cannot bump {txid}: it has descendants in the wallet ({children:?}) — \
+        let txid =
+            self.with_synced_wallet(|entry| {
+                // Descendant belt (2026-08-09 post-mortem; Core's `bumpfee`
+                // refuses identically): replacing a tx invalidates every child
+                // chained on its outputs — an own wallet tx among them would be
+                // orphaned outright, so refuse. bdk's `build_fee_bump` does not
+                // check this itself. Phrase matches Core ("descendants in the
+                // wallet") so callers classify both backends the same way.
+                let children = wallet_descendants(entry, txid);
+                anyhow::ensure!(
+                    children.is_empty(),
+                    "cannot bump {txid}: it has descendants in the wallet ({children:?}) — \
                  replacing it would orphan them"
+                );
+                let mut builder = entry
+                    .wallet
+                    .build_fee_bump(txid)
+                    .map_err(|e| anyhow!("bumpfee {txid}: {e}"))?;
+                builder.fee_rate(feerate);
+                let mut psbt = builder
+                    .finish()
+                    .map_err(|e| anyhow!("building bump: {e}"))?;
+                // A bump that shrinks an output below the chain's floor
+                // would be rejected (Pepecoin/Dogecoin) — refuse it here.
+                let floor = self.params.dust_floor_sat;
+                anyhow::ensure!(
+                psbt.unsigned_tx.output.iter().all(|o| o.value.to_sat() >= floor),
+                "cannot bump {txid}: an output would fall below this chain's minimum of {floor}"
             );
-            let mut builder = entry
-                .wallet
-                .build_fee_bump(txid)
-                .map_err(|e| anyhow!("bumpfee {txid}: {e}"))?;
-            builder.fee_rate(feerate);
-            let mut psbt = builder
-                .finish()
-                .map_err(|e| anyhow!("building bump: {e}"))?;
-            self.finalize(entry, &mut psbt)?;
-            let tx = psbt
-                .extract_tx()
-                .map_err(|e| anyhow!("extracting bump: {e}"))?;
-            let new_txid = self.broadcast_fan(&tx)?;
-            entry.wallet.apply_unconfirmed_txs([(tx, now_ts())]);
-            Ok(new_txid.to_string())
-        })?;
+                self.finalize(entry, &mut psbt)?;
+                let tx = psbt
+                    .extract_tx()
+                    .map_err(|e| anyhow!("extracting bump: {e}"))?;
+                let new_txid = self.broadcast_fan(&tx)?;
+                entry.wallet.apply_unconfirmed_txs([(tx, now_ts())]);
+                Ok(new_txid.to_string())
+            })?;
         self.poke_worker();
         Ok(txid)
     }
@@ -1646,6 +1720,149 @@ mod tests {
         // descriptor check: the persisted descriptors are the BIP-86 ones.
         let err = WalletManager::new(&dir).open("btc", params, &seed, DescriptorKind::Bip84);
         assert!(err.is_err(), "kind mismatch must fail the load");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    /// A BIP-44 (P2PKH) wallet on a base58-only chain — base58 "P..."
+    /// addresses, and no output ever below the chain's dust floor.
+    #[cfg(feature = "legacy-chains")]
+    #[test]
+    fn bip44_wallet_p2pkh_addresses_and_dust_floor() {
+        use bitcoin::hashes::Hash;
+        let dir = temp_data_dir();
+        let params: &'static ChainParams = Box::leak(Box::new(ChainParams {
+            p2pkh_prefix: 56,
+            p2sh_prefix: 22,
+            wif_prefix: 158,
+            bech32_hrp: "",
+            min_feerate_sat_kvb: 1_000_000,
+            dust_floor_sat: 1_000_000,
+            ..*btc_mainnet()
+        }));
+        let seed = WalletSeed::from_mnemonic(TEST_MNEMONIC, "").unwrap();
+        let manager = WalletManager::new(&dir);
+        let handle = manager
+            .open("btc", params, &seed, DescriptorKind::Bip44)
+            .unwrap();
+        let mut guard = handle.lock().unwrap();
+        let entry = &mut *guard;
+        let spk0 = entry
+            .wallet
+            .reveal_next_address(KeychainKind::External)
+            .address
+            .script_pubkey();
+        assert!(spk0.is_p2pkh());
+        let addr = spk_to_address(params, &spk0).unwrap();
+        assert!(addr.starts_with('P'), "{addr}");
+        assert_eq!(params.parse_address(&addr).unwrap(), spk0);
+
+        // Fund with 1.0 coin, confirmed in a fabricated block 1.
+        let funding = Transaction {
+            version: bitcoin::transaction::Version::ONE,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![bitcoin::TxIn {
+                previous_output: OutPoint {
+                    txid: Txid::from_byte_array([3u8; 32]),
+                    vout: 0,
+                },
+                ..Default::default()
+            }],
+            output: vec![TxOut {
+                value: Amount::from_sat(100_000_000),
+                script_pubkey: spk0,
+            }],
+        };
+        let fund_txid = funding.compute_txid();
+        let h1 = BlockHash::from_byte_array([1u8; 32]);
+        let genesis = entry.wallet.latest_checkpoint().block_id();
+        let cp = CheckPoint::from_block_ids([
+            genesis,
+            BlockId {
+                height: 1,
+                hash: h1,
+            },
+        ])
+        .unwrap();
+        let mut tx_update = TxUpdate::<ConfirmationBlockTime>::default();
+        tx_update.txs.push(Arc::new(funding));
+        tx_update.anchors.insert((
+            ConfirmationBlockTime {
+                block_id: BlockId {
+                    height: 1,
+                    hash: h1,
+                },
+                confirmation_time: 1,
+            },
+            fund_txid,
+        ));
+        entry
+            .wallet
+            .apply_update(Update {
+                last_active_indices: BTreeMap::new(),
+                tx_update,
+                chain: Some(cp),
+            })
+            .unwrap();
+
+        // 1000 sat/vB = 0.01 coin/kB (the Pepecoin mining minimum).
+        let feerate = FeeRate::from_sat_per_kwu(250_000);
+        let dest = ScriptBuf::new_p2sh(&bitcoin::ScriptHash::from_byte_array([5u8; 20]));
+        let floor = params.dust_floor_sat;
+
+        // Paying 0.995 leaves ~0.0027 change after a ~0.0023 fee: under the
+        // floor, so it is folded into the fee — one output only.
+        let psbt = build_with_dust_floor(
+            entry,
+            &dest,
+            99_500_000,
+            feerate,
+            Sequence::ENABLE_RBF_NO_LOCKTIME,
+            &[],
+            floor,
+        )
+        .unwrap();
+        assert_eq!(psbt.unsigned_tx.output.len(), 1);
+        assert_eq!(psbt.fee().unwrap().to_sat(), 500_000);
+        // Without the floor (upstream behaviour) bdk keeps that change.
+        let upstream = build_with_dust_floor(
+            entry,
+            &dest,
+            99_500_000,
+            feerate,
+            Sequence::ENABLE_RBF_NO_LOCKTIME,
+            &[],
+            0,
+        )
+        .unwrap();
+        assert_eq!(upstream.unsigned_tx.output.len(), 2);
+        // Paying 0.5 keeps a large change output, every output >= floor.
+        let psbt = build_with_dust_floor(
+            entry,
+            &dest,
+            50_000_000,
+            feerate,
+            Sequence::ENABLE_RBF_NO_LOCKTIME,
+            &[],
+            floor,
+        )
+        .unwrap();
+        assert_eq!(psbt.unsigned_tx.output.len(), 2);
+        assert!(psbt
+            .unsigned_tx
+            .output
+            .iter()
+            .all(|o| o.value.to_sat() >= floor));
+        // A payment below the floor is refused outright.
+        assert!(build_with_dust_floor(
+            entry,
+            &dest,
+            floor - 1,
+            feerate,
+            Sequence::ENABLE_RBF_NO_LOCKTIME,
+            &[],
+            floor,
+        )
+        .is_err());
+        drop(guard);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

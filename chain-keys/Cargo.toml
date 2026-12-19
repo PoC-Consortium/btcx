@@ -6,6 +6,11 @@ license.workspace = true
 repository.workspace = true
 description = "BIP39 mnemonic handling and BIP-86 wallet descriptor derivation for Bitcoin-family chains"
 
+[features]
+# Mechanisms for chains without SegWit / with merged mining: AuxPoW header
+# layout, BIP-44 P2PKH wallets. Off by default.
+legacy-chains = []
+
 [dependencies]
 anyhow = { workspace = true }
 bip39 = { workspace = true }

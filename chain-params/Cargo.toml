@@ -6,6 +6,11 @@ license.workspace = true
 repository.workspace = true
 description = "Chain parameters for Bitcoin-family chains: the ChainParams type, header layouts/hashing, bech32(m) and base58check addresses"
 
+[features]
+# Mechanisms for chains without SegWit / with merged mining: AuxPoW header
+# layout, BIP-44 P2PKH wallets. Off by default.
+legacy-chains = []
+
 [dependencies]
 anyhow = { workspace = true }
 bech32 = { workspace = true }

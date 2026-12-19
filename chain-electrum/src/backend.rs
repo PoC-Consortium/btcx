@@ -1146,6 +1146,18 @@ impl ElectrumBackend {
         let (tip_height, _) = self.tip()?;
         let span = tip_height.min(10);
         let start = tip_height - span;
+        // AuxPoW headers vary in length, so a concatenated run can't
+        // be split — fetch them one by one (batched) instead.
+        if !self.params.fixed_header_len() {
+            let heights: Vec<u64> = (start..=tip_height).collect();
+            let mut times: Vec<u64> = self
+                .headers_at(&heights)?
+                .into_iter()
+                .map(|(_, t)| u64::from(t))
+                .collect();
+            times.sort_unstable();
+            return Ok(times[times.len() / 2]);
+        }
         let headers = self.raw(
             "blockchain.block.headers",
             vec![
