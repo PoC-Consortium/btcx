@@ -1045,6 +1045,7 @@ mod tests {
         target_spacing_secs: 600,
         min_feerate_sat_kvb: 100,
         bip32_coin_type: 0,
+        dust_floor_sat: 0,
     };
 
     fn btc_mainnet() -> &'static ChainParams {
