@@ -21,7 +21,7 @@ use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use params_btcx::params::ChainParams;
+use chain_params::ChainParams;
 
 /// Overflow/glitch guard on user-supplied and estimator feerates (sat/vB) —
 /// NOT a fee ceiling (real caps are the caller's policy business). Shared by
@@ -431,6 +431,25 @@ pub fn manage_tls_pin(endpoint: &str, forget: bool) -> Result<Value> {
     )
 }
 
+/// The name this process announces to Electrum servers in `server.version`
+/// (see [`set_client_name`]).
+static CLIENT_NAME: std::sync::RwLock<Option<String>> = std::sync::RwLock::new(None);
+
+/// Announce `name` as the client name in the Electrum `server.version`
+/// handshake — call once at startup, before the first connection. Without it
+/// the name is this crate's own.
+pub fn set_client_name(name: impl Into<String>) {
+    *CLIENT_NAME.write().unwrap_or_else(|e| e.into_inner()) = Some(name.into());
+}
+
+fn client_name() -> String {
+    CLIENT_NAME
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .unwrap_or_else(|| env!("CARGO_PKG_NAME").to_string())
+}
+
 /// The directory a host application chose for its TLS certificate pins
 /// (see [`set_tls_pin_dir`]).
 static TLS_PIN_DIR: std::sync::RwLock<Option<std::path::PathBuf>> = std::sync::RwLock::new(None);
@@ -635,7 +654,7 @@ impl ElectrumBackend {
             .raw_call(
                 "server.version",
                 vec![
-                    electrum_client::Param::String("satchel".into()),
+                    electrum_client::Param::String(client_name()),
                     electrum_client::Param::String("1.4".into()),
                 ],
             )
@@ -1293,15 +1312,10 @@ impl ElectrumPool {
 #[cfg(test)]
 mod electrum_pool_tests {
     use super::*;
-    use params_btcx::params::Network;
-    use params_btcx::registry;
 
     #[test]
     fn pool_reuses_connections_and_prunes_reconfigured_urls() {
-        let params = registry::get("btc")
-            .expect("built-in btc")
-            .params(Network::Mainnet)
-            .expect("btc mainnet params");
+        let params = &params_btcx::BTCX_MAINNET;
         let pool = ElectrumPool::new();
         let both = ["tcp://a:1", "tcp://b:1"];
         let only_a = ["tcp://a:1"];

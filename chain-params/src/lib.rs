@@ -1,12 +1,9 @@
-//! Chain and network parameters.
+//! Chain parameters for Bitcoin-family chains: the [`ChainParams`] type, block
+//! header layouts and hashing, and the address codec.
 //!
-//! Bitcoin PoCX values were read from `bitcoin-pocx/bitcoin/src/kernel/chainparams.cpp`
-//! (the `ENABLE_POCX` build) — spec §3. Do not edit without re-checking the
-//! source of truth.
-//!
-//! Note: BTCX **regtest** shares Bitcoin regtest's network magic
-//! (`fa bf b5 da`) and default port (18444); test setups must assign
-//! explicit distinct ports.
+//! This crate holds mechanisms only. It defines no coin: the values for a
+//! concrete chain are supplied by whoever knows that chain (for Bitcoin PoCX
+//! the `params-btcx` crate).
 
 use anyhow::{Context, Result};
 use bech32::Hrp;
@@ -24,9 +21,8 @@ pub enum Network {
     Regtest,
 }
 
-/// How a chain's block header is laid out and hashed. Coins are otherwise
-/// Bitcoin-shaped; Bitcoin PoCX differs only here (its PoC consensus fields
-/// plus a generator signature that is excluded from the block hash).
+/// How a chain's block header is laid out and hashed. Which chain uses which
+/// layout is part of that chain's [`ChainParams`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HeaderFormat {
     /// 80-byte Bitcoin header, hashed whole.
@@ -37,9 +33,9 @@ pub enum HeaderFormat {
 }
 
 impl HeaderFormat {
-    /// Parse the `header_format` token from a coin template (`coins.toml`).
-    /// Only the two layouts this crate knows how to hash are accepted; an
-    /// exotic header (e.g. AuxPoW merged-mining) needs a new variant + code.
+    /// Parse a `header_format` token from a coin definition file. Only the
+    /// layouts this crate knows how to hash are accepted; another layout
+    /// needs a new variant + code.
     pub fn from_token(s: &str) -> Result<Self> {
         match s.to_ascii_lowercase().as_str() {
             "bitcoin" => Ok(Self::Bitcoin),
@@ -54,7 +50,8 @@ impl HeaderFormat {
 /// Static parameters of one (coin, network) pair.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ChainParams {
-    /// Stable coin id ("btcx", "btc") — keys this into the registry.
+    /// Stable lowercase coin id ("btcx", "btc"). Names the chain in errors
+    /// and keys per-coin state (wallet files, connection pools).
     pub coin_id: &'static str,
     pub network: Network,
     /// Header layout/hashing for this coin.
@@ -74,102 +71,14 @@ pub struct ChainParams {
     /// minimum, but some chains bake in a higher wallet `-mintxfee`
     /// (Litecoin's is ~10 sat/vB = 10_000) that no RPC exposes, so a spend
     /// below it is rejected outright (-6 "lower than the minimum fee rate
-    /// setting"). Floors the caller's fee-rate selection. From coins.toml
-    /// (`min_feerate_sat_vb`, human sat/vB, fractions allowed); 100 for the
-    /// built-ins. Integer sat/kvB is the internal feerate unit everywhere —
+    /// setting"). Floors the caller's fee-rate selection. 100 unless the
+    /// chain needs more. Integer sat/kvB is the internal feerate unit everywhere —
     /// f64 only exists at human-facing edges.
     pub min_feerate_sat_kvb: u64,
+    /// BIP-32 coin type of this chain's on-chain wallet, on this network:
+    /// the wallet account lives at `m/purpose'/bip32_coin_type'/0'`.
+    pub bip32_coin_type: u32,
 }
-
-pub const BTCX_MAINNET: ChainParams = ChainParams {
-    coin_id: "btcx",
-    network: Network::Mainnet,
-    header_format: HeaderFormat::Pocx,
-    magic: [0xa7, 0x3c, 0x91, 0x5e],
-    default_p2p_port: 8338,
-    p2pkh_prefix: 0x55,
-    p2sh_prefix: 0x5a,
-    wif_prefix: 0x80,
-    bech32_hrp: "pocx",
-    genesis_hash: "6ab422073e327d42a0e5dfaaa26564324ddb225e53c64da89283cd4e3dfb7ac6",
-    target_spacing_secs: 120,
-    min_feerate_sat_kvb: 100,
-};
-
-pub const BTCX_TESTNET: ChainParams = ChainParams {
-    coin_id: "btcx",
-    network: Network::Testnet,
-    header_format: HeaderFormat::Pocx,
-    magic: [0x6d, 0xf2, 0x48, 0xb4],
-    default_p2p_port: 18338,
-    p2pkh_prefix: 0x7f,
-    p2sh_prefix: 0x84,
-    wif_prefix: 0xef,
-    bech32_hrp: "tpocx",
-    genesis_hash: "181c51a172fe20c203e463f6f203b7d9be388fa0f1282e507192f94d24a57e81",
-    target_spacing_secs: 120,
-    min_feerate_sat_kvb: 100,
-};
-
-pub const BTCX_REGTEST: ChainParams = ChainParams {
-    coin_id: "btcx",
-    network: Network::Regtest,
-    header_format: HeaderFormat::Pocx,
-    magic: [0xfa, 0xbf, 0xb5, 0xda],
-    default_p2p_port: 18444,
-    p2pkh_prefix: 0x6f,
-    p2sh_prefix: 0xc4,
-    wif_prefix: 0xef,
-    bech32_hrp: "rpocx",
-    genesis_hash: "2a98a52253aeff06093948b00568d380b7634621bc606403127973c9acbbfde0",
-    target_spacing_secs: 120,
-    min_feerate_sat_kvb: 100,
-};
-
-pub const BTC_MAINNET: ChainParams = ChainParams {
-    coin_id: "btc",
-    network: Network::Mainnet,
-    header_format: HeaderFormat::Bitcoin,
-    magic: [0xf9, 0xbe, 0xb4, 0xd9],
-    default_p2p_port: 8333,
-    p2pkh_prefix: 0x00,
-    p2sh_prefix: 0x05,
-    wif_prefix: 0x80,
-    bech32_hrp: "bc",
-    genesis_hash: "000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f",
-    target_spacing_secs: 600,
-    min_feerate_sat_kvb: 100,
-};
-
-pub const BTC_TESTNET: ChainParams = ChainParams {
-    coin_id: "btc",
-    network: Network::Testnet,
-    header_format: HeaderFormat::Bitcoin,
-    magic: [0x0b, 0x11, 0x09, 0x07],
-    default_p2p_port: 18333,
-    p2pkh_prefix: 0x6f,
-    p2sh_prefix: 0xc4,
-    wif_prefix: 0xef,
-    bech32_hrp: "tb",
-    genesis_hash: "000000000933ea01ad0ee984209779baaec3ced90fa3f408719526f8d77f4943",
-    target_spacing_secs: 600,
-    min_feerate_sat_kvb: 100,
-};
-
-pub const BTC_REGTEST: ChainParams = ChainParams {
-    coin_id: "btc",
-    network: Network::Regtest,
-    header_format: HeaderFormat::Bitcoin,
-    magic: [0xfa, 0xbf, 0xb5, 0xda],
-    default_p2p_port: 18444,
-    p2pkh_prefix: 0x6f,
-    p2sh_prefix: 0xc4,
-    wif_prefix: 0xef,
-    bech32_hrp: "bcrt",
-    genesis_hash: "0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206",
-    target_spacing_secs: 600,
-    min_feerate_sat_kvb: 100,
-};
 
 impl ChainParams {
     /// bech32 (witness v0) address for a segwit script pubkey program.
@@ -312,69 +221,91 @@ impl ChainParams {
     }
 }
 
-/// Parse "btcx:50.0" / "btc:0.001" into (coin_id, base units). The coin must
-/// be in the shipped registry. Shared by CLIs and daemon APIs so all speak
-/// the same amount grammar.
-pub fn parse_coin_amount(input: &str) -> Result<(String, u64)> {
-    let (coin, amount) = input
-        .split_once(':')
-        .with_context(|| format!("expected coin:amount, got {input:?}"))?;
-    let coin_id = coin.to_ascii_lowercase();
-    anyhow::ensure!(
-        crate::registry::get(&coin_id).is_some(),
-        "unknown coin {coin_id:?} (not in the shipped registry)"
-    );
-    let (whole, frac) = match amount.split_once('.') {
-        Some((w, f)) => (w, f),
-        None => (amount, ""),
-    };
-    anyhow::ensure!(!amount.is_empty(), "empty amount");
-    anyhow::ensure!(frac.len() <= 8, "more than 8 decimal places in {amount:?}");
-    let whole: u64 = if whole.is_empty() {
-        0
-    } else {
-        whole.parse().context("bad amount")?
-    };
-    let frac: u64 = if frac.is_empty() {
-        0
-    } else {
-        format!("{frac:0<8}").parse().context("bad amount")?
-    };
-    Ok((coin_id, whole * 100_000_000 + frac))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn coin_amount_parsing() {
-        assert_eq!(
-            parse_coin_amount("btcx:50.0").unwrap(),
-            ("btcx".to_string(), 50_0000_0000)
-        );
-        assert_eq!(
-            parse_coin_amount("btc:0.001").unwrap(),
-            ("btc".to_string(), 10_0000)
-        );
-        assert_eq!(
-            parse_coin_amount("btc:1").unwrap(),
-            ("btc".to_string(), 1_0000_0000)
-        );
-        assert_eq!(
-            parse_coin_amount("btcx:0.00000001").unwrap(),
-            ("btcx".to_string(), 1)
-        );
-        // Case is normalized to the lowercase registry id.
-        assert_eq!(
-            parse_coin_amount("BTC:1").unwrap(),
-            ("btc".to_string(), 1_0000_0000)
-        );
-        assert!(parse_coin_amount("doge:1").is_err());
-        assert!(parse_coin_amount("btc:0.000000001").is_err());
-        assert!(parse_coin_amount("btc").is_err());
-        assert!(parse_coin_amount("btc:").is_err());
-    }
+    // Fixture chains: one per header layout. Values of real chains, used
+    // here only to exercise the codec and the hashing.
+    const BTCX_MAINNET: ChainParams = ChainParams {
+        coin_id: "btcx",
+        network: Network::Mainnet,
+        header_format: HeaderFormat::Pocx,
+        magic: [0xa7, 0x3c, 0x91, 0x5e],
+        default_p2p_port: 8338,
+        p2pkh_prefix: 0x55,
+        p2sh_prefix: 0x5a,
+        wif_prefix: 0x80,
+        bech32_hrp: "pocx",
+        genesis_hash: "6ab422073e327d42a0e5dfaaa26564324ddb225e53c64da89283cd4e3dfb7ac6",
+        target_spacing_secs: 120,
+        min_feerate_sat_kvb: 100,
+        bip32_coin_type: 0x504F_4358,
+    };
+
+    const BTCX_REGTEST: ChainParams = ChainParams {
+        coin_id: "btcx",
+        network: Network::Regtest,
+        header_format: HeaderFormat::Pocx,
+        magic: [0xfa, 0xbf, 0xb5, 0xda],
+        default_p2p_port: 18444,
+        p2pkh_prefix: 0x6f,
+        p2sh_prefix: 0xc4,
+        wif_prefix: 0xef,
+        bech32_hrp: "rpocx",
+        genesis_hash: "2a98a52253aeff06093948b00568d380b7634621bc606403127973c9acbbfde0",
+        target_spacing_secs: 120,
+        min_feerate_sat_kvb: 100,
+        bip32_coin_type: 1,
+    };
+
+    const BTC_MAINNET: ChainParams = ChainParams {
+        coin_id: "btc",
+        network: Network::Mainnet,
+        header_format: HeaderFormat::Bitcoin,
+        magic: [0xf9, 0xbe, 0xb4, 0xd9],
+        default_p2p_port: 8333,
+        p2pkh_prefix: 0x00,
+        p2sh_prefix: 0x05,
+        wif_prefix: 0x80,
+        bech32_hrp: "bc",
+        genesis_hash: "000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f",
+        target_spacing_secs: 600,
+        min_feerate_sat_kvb: 100,
+        bip32_coin_type: 0,
+    };
+
+    const BTC_TESTNET: ChainParams = ChainParams {
+        coin_id: "btc",
+        network: Network::Testnet,
+        header_format: HeaderFormat::Bitcoin,
+        magic: [0x0b, 0x11, 0x09, 0x07],
+        default_p2p_port: 18333,
+        p2pkh_prefix: 0x6f,
+        p2sh_prefix: 0xc4,
+        wif_prefix: 0xef,
+        bech32_hrp: "tb",
+        genesis_hash: "000000000933ea01ad0ee984209779baaec3ced90fa3f408719526f8d77f4943",
+        target_spacing_secs: 600,
+        min_feerate_sat_kvb: 100,
+        bip32_coin_type: 0,
+    };
+
+    const BTC_REGTEST: ChainParams = ChainParams {
+        coin_id: "btc",
+        network: Network::Regtest,
+        header_format: HeaderFormat::Bitcoin,
+        magic: [0xfa, 0xbf, 0xb5, 0xda],
+        default_p2p_port: 18444,
+        p2pkh_prefix: 0x6f,
+        p2sh_prefix: 0xc4,
+        wif_prefix: 0xef,
+        bech32_hrp: "bcrt",
+        genesis_hash: "0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206",
+        target_spacing_secs: 600,
+        min_feerate_sat_kvb: 100,
+        bip32_coin_type: 0,
+    };
 
     /// Raw genesis headers captured from the actual regtest nodes
     /// (`getblockheader <hash> false`).

@@ -1,32 +1,36 @@
 [workspace]
 resolver = "2"
 members = [
-    "params-btcx",
-    "keys-btcx",
+    "chain-params",
+    "chain-keys",
     "seedstore",
-    "electrum-btcx",
-    "wallet-btcx",
+    "chain-electrum",
+    "chain-wallet",
+    "params-btcx",
 ]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/PoC-Consortium/btcx"
 
 [workspace.dependencies]
-params-btcx = { path = "params-btcx" }
-keys-btcx = { path = "keys-btcx" }
+# The wallet stack: mechanisms for any Bitcoin-family chain, no coin values.
+chain-params = { path = "chain-params" }
+chain-keys = { path = "chain-keys" }
 seedstore = { path = "seedstore" }
-electrum-btcx = { path = "electrum-btcx" }
-wallet-btcx = { path = "wallet-btcx" }
+chain-electrum = { path = "chain-electrum" }
+chain-wallet = { path = "chain-wallet" }
+# The definition of one coin: Bitcoin PoCX.
+params-btcx = { path = "params-btcx" }
 
 # Bitcoin stack — versions must stay mutually compatible (all on bitcoin 0.32).
 bitcoin = { version = "0.32", features = ["serde", "rand-std"] }
 # rusqlite feature: bdk's sqlite persister (bundled libsqlite3-sys).
 bdk_wallet = { version = "3", features = ["rusqlite"] }
 electrum-client = "0.25"
-# electrum-btcx dials Electrum ssl:// itself (CA roots first, trust-on-first-use
+# chain-electrum dials Electrum ssl:// itself (CA roots first, trust-on-first-use
 # pins for self-signed servers); host applications may install their own
 # process CryptoProvider first.
 rustls = "0.23"
@@ -49,7 +53,6 @@ rand = "0.10"
 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-toml = "1"
 anyhow = "1"
 thiserror = "2"
 hex = "0.4"

@@ -1,0 +1,14 @@
+[package]
+name = "chain-params"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Chain parameters for Bitcoin-family chains: the ChainParams type, header layouts/hashing, bech32(m) and base58check addresses"
+
+[dependencies]
+anyhow = { workspace = true }
+bech32 = { workspace = true }
+bitcoin = { workspace = true }
+hex = { workspace = true }
+serde = { workspace = true }
