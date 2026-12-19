@@ -7,6 +7,9 @@ repository.workspace = true
 description = "BDK on-chain wallet for Bitcoin-family chains: BIP-84/BIP-86 wallets synced over chain-electrum, sqlite-persisted, with send/RBF/CPFP and capped address handout"
 
 [features]
+# Mechanisms for chains without SegWit / with merged mining: AuxPoW header
+# layout, BIP-44 P2PKH wallets. Off by default.
+legacy-chains = ["chain-params/legacy-chains", "chain-keys/legacy-chains", "chain-electrum/legacy-chains"]
 # Swap-funding primitives: build-and-hold funding txs with input
 # reservation, cancel/release, and wallet-change-output discovery.
 # Expressed in generic address/amount/script terms — no swap-engine types.

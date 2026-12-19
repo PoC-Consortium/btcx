@@ -30,6 +30,13 @@ pub enum HeaderFormat {
     /// 286-byte Bitcoin PoCX header; the trailing 65-byte signature is zeroed
     /// before hashing (`CBlockHeader::GetHash`, ENABLE_POCX).
     Pocx,
+    /// Merged-mined (AuxPoW) chains such as Dogecoin. Electrum servers serve
+    /// the 80-byte base header, followed — for a merge-mined block (version
+    /// bit 0x100) — by the variable-length AuxPoW proof. The block hash is
+    /// the double-SHA256 of the 80-byte base, like Bitcoin; the proof is
+    /// skipped. Needs the `legacy-chains` feature.
+    #[cfg(feature = "legacy-chains")]
+    AuxPow,
 }
 
 impl HeaderFormat {
@@ -40,8 +47,12 @@ impl HeaderFormat {
         match s.to_ascii_lowercase().as_str() {
             "bitcoin" => Ok(Self::Bitcoin),
             "pocx" => Ok(Self::Pocx),
+            #[cfg(feature = "legacy-chains")]
+            "auxpow" => Ok(Self::AuxPow),
             other => {
-                anyhow::bail!("unknown header_format {other:?} (expected \"bitcoin\" or \"pocx\")")
+                anyhow::bail!(
+                    "unknown header_format {other:?} (expected \"bitcoin\", \"pocx\" or \"auxpow\")"
+                )
             }
         }
     }
@@ -142,14 +153,52 @@ impl ChainParams {
         match self.header_format {
             HeaderFormat::Pocx => 286,
             HeaderFormat::Bitcoin => 80,
+            #[cfg(feature = "legacy-chains")]
+            HeaderFormat::AuxPow => 80,
         }
     }
 
-    /// Block hash (display-order hex) of a raw serialized header. Bitcoin
-    /// PoCX hashes the header with the 65-byte signature zeroed
-    /// (`CBlockHeader::GetHash`); Bitcoin hashes all 80 bytes.
-    pub fn header_hash(&self, raw: &[u8]) -> Result<String> {
-        use bitcoin::hashes::{sha256d, Hash};
+    /// Whether every header has the same length ([`Self::header_len`]).
+    /// False for AuxPoW chains, whose merge-mined headers carry a
+    /// variable-length proof — a concatenated header run can't be split by
+    /// length there.
+    pub fn fixed_header_len(&self) -> bool {
+        !self.is_auxpow()
+    }
+
+    fn is_auxpow(&self) -> bool {
+        #[cfg(feature = "legacy-chains")]
+        {
+            self.header_format == HeaderFormat::AuxPow
+        }
+        #[cfg(not(feature = "legacy-chains"))]
+        {
+            false
+        }
+    }
+
+    /// The part of a raw header that is hashed and read: the whole header for
+    /// Bitcoin/PoCX (exact length enforced), the 80-byte base for AuxPoW
+    /// (anything after it must be the proof of a block flagged merge-mined).
+    fn header_base<'a>(&self, raw: &'a [u8]) -> Result<&'a [u8]> {
+        if self.is_auxpow() {
+            anyhow::ensure!(
+                raw.len() >= 80,
+                "raw header is {} bytes, expected at least 80 for {:?}",
+                raw.len(),
+                self.coin_id
+            );
+            if raw.len() > 80 {
+                let version = u32::from_le_bytes(raw[0..4].try_into().expect("length checked"));
+                anyhow::ensure!(
+                    version & 0x100 != 0,
+                    "raw header for {:?} carries {} trailing bytes but its version {version:#x} has no AuxPoW flag",
+                    self.coin_id,
+                    raw.len() - 80
+                );
+            }
+            return Ok(&raw[..80]);
+        }
         anyhow::ensure!(
             raw.len() == self.header_len(),
             "raw header is {} bytes, expected {} for {:?}",
@@ -157,8 +206,19 @@ impl ChainParams {
             self.header_len(),
             self.coin_id
         );
+        Ok(raw)
+    }
+
+    /// Block hash (display-order hex) of a raw serialized header. Bitcoin
+    /// PoCX hashes the header with the 65-byte signature zeroed
+    /// (`CBlockHeader::GetHash`); Bitcoin hashes all 80 bytes.
+    pub fn header_hash(&self, raw: &[u8]) -> Result<String> {
+        use bitcoin::hashes::{sha256d, Hash};
+        let raw = self.header_base(raw)?;
         let digest = match self.header_format {
             HeaderFormat::Bitcoin => sha256d::Hash::hash(raw),
+            #[cfg(feature = "legacy-chains")]
+            HeaderFormat::AuxPow => sha256d::Hash::hash(raw),
             HeaderFormat::Pocx => {
                 let mut unsigned = raw.to_vec();
                 let sig_start = unsigned.len() - 65;
@@ -174,13 +234,7 @@ impl ChainParams {
     /// `nTime` of a raw serialized header — same offset (68) on both
     /// chains: version(4) + prev(32) + merkle(32).
     pub fn header_time(&self, raw: &[u8]) -> Result<u32> {
-        anyhow::ensure!(
-            raw.len() == self.header_len(),
-            "raw header is {} bytes, expected {} for {:?}",
-            raw.len(),
-            self.header_len(),
-            self.coin_id
-        );
+        let raw = self.header_base(raw)?;
         Ok(u32::from_le_bytes(
             raw[68..72].try_into().expect("length checked"),
         ))
@@ -366,6 +420,40 @@ mod tests {
     const BTCX_REGTEST_BLOCK1_HASH: &str =
         "93e81357d64a6060f60d9da3c16c07bc46f4a8ddf8c398155fb1a52daeeba1cd";
     const BTC_REGTEST_GENESIS_HDR: &str = "0100000000000000000000000000000000000000000000000000000000000000000000003ba3edfd7a7b12b27ac72c3e67768f617fc81bc3888a51323a9fb8aa4b1e5e4adae5494dffff7f2002000000";
+
+    #[cfg(feature = "legacy-chains")]
+    #[test]
+    fn auxpow_headers_hash_their_80_byte_base() {
+        use bitcoin::hashes::{sha256d, Hash};
+        let p = ChainParams {
+            header_format: HeaderFormat::AuxPow,
+            ..BTC_MAINNET
+        };
+        // A base header flagged merge-mined (version bit 0x100), time 0x5f5e1000.
+        let mut base = vec![0u8; 80];
+        base[0..4].copy_from_slice(&0x0062_0104u32.to_le_bytes());
+        base[68..72].copy_from_slice(&0x5f5e_1000u32.to_le_bytes());
+        let mut expect = sha256d::Hash::hash(&base).to_byte_array();
+        expect.reverse();
+        let mut full = base.clone();
+        full.extend_from_slice(&[0xab; 772]); // the AuxPoW proof (852 bytes total)
+        assert_eq!(p.header_hash(&full).unwrap(), hex::encode(expect));
+        assert_eq!(p.header_hash(&base).unwrap(), hex::encode(expect));
+        assert_eq!(p.header_time(&full).unwrap(), 0x5f5e_1000);
+        assert!(!p.fixed_header_len());
+        // Trailing bytes without the AuxPoW flag, or a short header: refused.
+        let mut unflagged = full.clone();
+        unflagged[0..4].copy_from_slice(&4u32.to_le_bytes());
+        assert!(p.header_hash(&unflagged).is_err());
+        assert!(p.header_hash(&base[..79]).is_err());
+        assert_eq!(
+            HeaderFormat::from_token("AuxPoW").unwrap(),
+            HeaderFormat::AuxPow
+        );
+        // Bitcoin keeps its exact-80 rule.
+        assert!(BTC_MAINNET.header_hash(&full).is_err());
+        assert!(BTC_MAINNET.fixed_header_len());
+    }
 
     #[test]
     fn header_hash_and_time() {
