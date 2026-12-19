@@ -4,13 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Chain parameters, coin registry and coins.toml loader for Bitcoin and Bitcoin PoCX (BTCX): header formats/hashing, bech32(m) addresses"
+description = "Bitcoin PoCX (BTCX) chain parameters: mainnet/testnet/regtest values and the BTCX BIP-32 coin type"
 
 [dependencies]
-anyhow = { workspace = true }
-bech32 = { workspace = true }
-bitcoin = { workspace = true }
+chain-params = { workspace = true }
+
+[dev-dependencies]
 hex = { workspace = true }
-keys-btcx = { workspace = true }
-serde = { workspace = true }
-toml = { workspace = true }

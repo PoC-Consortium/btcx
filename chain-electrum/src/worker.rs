@@ -432,8 +432,6 @@ fn observe(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use params_btcx::params::Network;
-    use params_btcx::registry;
 
     fn bare_worker(chain: Arc<ElectrumBackend>) -> SyncWorker {
         SyncWorker {
@@ -450,10 +448,7 @@ mod tests {
     }
 
     fn dead_backend() -> Arc<ElectrumBackend> {
-        let params = registry::get("btc")
-            .expect("built-in btc")
-            .params(Network::Mainnet)
-            .expect("btc mainnet params");
+        let params = &params_btcx::BTCX_MAINNET;
         // Lazy — never dialed by these tests.
         Arc::new(ElectrumBackend::new(params, "tcp://127.0.0.1:1").unwrap())
     }

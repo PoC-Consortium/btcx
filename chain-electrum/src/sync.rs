@@ -14,7 +14,7 @@
 //!   PoCX's 286-byte headers are handled exactly like everywhere else in
 //!   this crate, and stock upstream bdk needs no fork.
 //!
-//! [`ChainParams::header_hash`]: params_btcx::params::ChainParams::header_hash
+//! [`ChainParams::header_hash`]: chain_params::ChainParams::header_hash
 
 use std::collections::{BTreeMap, HashSet};
 use std::str::FromStr;

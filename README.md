@@ -16,24 +16,43 @@ greenfield crates only.
 
 ## Crates
 
+Two groups, in one workspace so a single revision pins both.
+
+**The wallet stack** — mechanisms for any Bitcoin-family chain. These crates
+define no coin and know nothing about swaps; they work on whatever
+`ChainParams` they are handed.
+
 | Crate | Contents |
 |---|---|
-| `params-btcx` | Chain parameters (BTCX mainnet/testnet/regtest + BTC), coin registry, 286-byte Bitcoin PoCX header hashing, bech32/bech32m address encode/parse (`pocx` HRP) + base58check legacy P2PKH/P2SH parse |
-| `keys-btcx` | BIP39 seed → BIP-86 descriptors, coin type `0x504F4358` (SLIP-44 1347371864) |
+| `chain-params` | The `ChainParams` type, block-header layouts and hashing (80-byte Bitcoin, 286-byte Bitcoin PoCX), bech32/bech32m address encode/parse + base58check legacy P2PKH/P2SH parse |
+| `chain-keys` | BIP39 seed → BIP-84 / BIP-86 descriptors at a caller-supplied coin type |
 | `seedstore` | Seed-at-rest: scrypt + ChaCha20Poly1305 (passphrase), OS keyring behind a desktop-only feature |
-| `electrum-btcx` | Electrum connection manager: server list/failover/health, scripthash subscriptions, raw-header fetch with PoCX hashing, background sync worker producing BDK updates |
-| `wallet-btcx` | BDK v2 wallet: create/restore, send/receive, history, RBF/sweep/CPFP, fee estimation, sqlite persistence; swap-funding primitives behind the `swap-support` feature |
+| `chain-electrum` | Electrum connection manager: server list/failover/health, scripthash subscriptions, raw-header fetch, background sync worker producing BDK updates |
+| `chain-wallet` | BDK wallet: create/restore, send/receive, history, RBF/sweep/CPFP, fee estimation, sqlite persistence; swap-funding primitives behind the `swap-support` feature |
 
-`wallet-btcx` is multi-coin via the registry (it also speaks vanilla BTC as the
-swap counterparty). All crates build on **stock, unforked** BDK v2 /
-rust-bitcoin — the 286-byte header rule lives in `params-btcx` and is applied
-at the Electrum boundary.
+**The BTCX definition** — the facts of one coin.
+
+| Crate | Contents |
+|---|---|
+| `params-btcx` | BTCX mainnet/testnet/regtest `ChainParams` values and the BTCX BIP-32 coin type (`0x504F4358`, SLIP-44 1347371864; `1'` on test networks) |
+
+What belongs where:
+
+- A mechanism any Bitcoin-family chain could use goes into the wallet stack.
+- A fact about BTCX goes into `params-btcx`.
+- The definition of any other coin, and anything about swapping, belongs to
+  the application that needs it (Satchel), not here.
+
+All crates build on **stock, unforked** BDK / rust-bitcoin — the 286-byte
+header rule is a header layout in `chain-params` and is applied at the
+Electrum boundary.
 
 ## Consumers
 
-- **satchel / pactd** — swap engine (`libswap`) builds on `wallet-btcx` with
-  `swap-support`
-- **phoenix-pocx** — Tauri commands over `wallet-btcx` for the mobile wallet
+- **satchel / pactd** — swap engine (`libswap`) builds on `chain-wallet` with
+  `swap-support`, and adds its own coin registry and the other coins'
+  definitions
+- **phoenix-pocx** — Tauri commands over `chain-wallet` + `params-btcx` for the mobile wallet
   and desktop nodeless mode
 
 Extracted at satchel `fa169fc` (post v0.1.0-rc12). See

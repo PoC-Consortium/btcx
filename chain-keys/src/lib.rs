@@ -4,11 +4,11 @@
 //! (+ optional passphrase). The on-chain wallet branches are the standard
 //! single-key purposes — BIP-84 (`m/84'/coin_type'/0'`, segwit v0 `wpkh`)
 //! and BIP-86 (`m/86'/coin_type'/0'`, taproot `tr`), selected by
-//! [`DescriptorKind`] — where `coin_type` is the per-asset constant
-//! ([`COIN_BTC`], [`COIN_BTCX`]) — asset, not network (spec §4.1).
+//! [`DescriptorKind`] — where `coin_type` is supplied by the caller (a
+//! chain's `ChainParams::bip32_coin_type`).
 //! Standard paths keep the funds recoverable in any descriptor wallet.
 //!
-//! Protocol-specific trees (e.g. Pact's `m/7228'` purpose) are NOT defined
+//! Protocol-specific trees (a consumer's own purpose level) are NOT defined
 //! here — consumers build them on top via [`WalletSeed::master_xpriv`] /
 //! [`WalletSeed::derive_hardened`].
 
@@ -17,11 +17,6 @@ use bitcoin::bip32::{ChildNumber, Xpriv};
 use bitcoin::secp256k1::{All, Secp256k1, SecretKey};
 use bitcoin::NetworkKind;
 
-/// Asset constants for `coin(c)` — asset, not network (spec §4.1).
-pub const COIN_BTC: u32 = 0;
-/// `0x504F4358` = ASCII "POCX" (matches the node's `POCX` assignment marker).
-pub const COIN_BTCX: u32 = 0x504F_4358;
-
 /// Which standard single-key wallet descriptor family to derive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DescriptorKind {
@@ -29,8 +24,7 @@ pub enum DescriptorKind {
     /// (a plot account_id is a 20-byte witness program) and Phoenix are
     /// segwit v0 only.
     Bip84,
-    /// BIP-86 `tr(...)` — taproot key-spend. Existing live Satchel wallets
-    /// and taproot swaps.
+    /// BIP-86 `tr(...)` — taproot key-spend.
     Bip86,
 }
 
@@ -90,8 +84,7 @@ impl WalletSeed {
     /// Account xprv of the on-chain wallet at `m/purpose'/coin_type'/0'` —
     /// the standard BIP-84/BIP-86 branch of the seed. Standard paths keep
     /// the funds recoverable in any descriptor wallet. `coin_type` is the
-    /// registry's `bip32_coin_type` (spec §4.1), NOT the SLIP-44 network
-    /// constant of whatever network the coin happens to run.
+    /// chain's own BIP-32 coin type as its definition states it.
     pub fn wallet_account_xpriv(&self, kind: DescriptorKind, coin_type: u32) -> Result<Xpriv> {
         let path: Vec<ChildNumber> = [kind.purpose(), coin_type, 0]
             .iter()
@@ -130,6 +123,11 @@ impl WalletSeed {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Two coin types to derive at: the SLIP-44 Bitcoin one (published
+    // vectors) and a large registered one.
+    const COIN_BTC: u32 = 0;
+    const COIN_BTCX: u32 = 0x504F_4358;
 
     /// The standard BIP39 test mnemonic; used for spec test vectors too.
     pub const TEST_MNEMONIC: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";

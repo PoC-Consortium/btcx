@@ -1,13 +1,13 @@
 [package]
-name = "electrum-btcx"
+name = "chain-electrum"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Electrum connection layer for Bitcoin and Bitcoin PoCX (BTCX): raw-header-safe chain reads, scripthash subscriptions, a background BDK sync worker, and passive server health"
+description = "Electrum connection layer for Bitcoin-family chains: raw-header-safe chain reads, scripthash subscriptions, a background BDK sync worker, and passive server health"
 
 [dependencies]
-params-btcx = { workspace = true }
+chain-params = { workspace = true }
 anyhow = { workspace = true }
 bitcoin = { workspace = true }
 bdk_wallet = { workspace = true }
@@ -21,4 +21,5 @@ webpki-roots = { workspace = true }
 x509-parser = { workspace = true }
 
 [dev-dependencies]
+params-btcx = { workspace = true }
 rcgen = { workspace = true }

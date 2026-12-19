@@ -3,7 +3,7 @@
 //! - [`backend`] — [`ElectrumBackend`]: one lazy, self-healing connection
 //!   per server (`tcp://` / `ssl://` with persistent trust-on-first-use certificate pins),
 //!   batched scripthash reads, raw-header handling via
-//!   `params_btcx::params::ChainParams::header_hash` (Bitcoin PoCX 286-byte
+//!   `chain_params::ChainParams::header_hash` (Bitcoin PoCX 286-byte
 //!   headers never meet `electrum-client`'s Bitcoin-typed header API), fee
 //!   estimation, and [`ElectrumPool`] for connection reuse.
 //! - [`server_health`] — passive per-server health cells and the sticky

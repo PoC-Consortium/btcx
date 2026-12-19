@@ -1,18 +1,18 @@
 //! Nodeless on-chain wallet — bdk over the raw Electrum machinery of
-//! `electrum-btcx`.
+//! `chain-electrum`.
 //!
 //! A `bdk_wallet::Wallet` derived from a BIP39 seed
-//! ([`keys_btcx::WalletSeed`]) at the standard BIP-84 (`wpkh`) or BIP-86
+//! ([`chain_keys::WalletSeed`]) at the standard BIP-84 (`wpkh`) or BIP-86
 //! (`tr`) branch, selected per wallet by [`DescriptorKind`], synced over
 //! the PoCX-header-safe raw Electrum calls of
-//! [`electrum_btcx::ElectrumBackend`], and persisted per coin in the data
+//! [`chain_electrum::ElectrumBackend`], and persisted per coin in the data
 //! dir. [`BdkWalletBackend`] serves the wallet operations — balance,
 //! addresses, sends, RBF bumps, CPFP signing, activity — that only a node
 //! wallet could serve otherwise; chain reads ride the wrapped Electrum
 //! backend.
 //!
 //! Syncing is a BACKGROUND job: the per-coin
-//! [`electrum_btcx::SyncWorker`] keeps the bdk cache fresh over the coin's
+//! [`chain_electrum::SyncWorker`] keeps the bdk cache fresh over the coin's
 //! one long-lived Electrum connection, so the wallet operations here never
 //! perform chain I/O for the wallet's own state — reads serve the cache
 //! as-is, writes only gate on the worker's first-sync latch.
@@ -21,7 +21,7 @@
 //! - Address encode/decode goes through [`ChainParams`] (per-coin HRPs).
 //!   The `bitcoin::Network` handed to bdk is the constant
 //!   [`bitcoin::Network::Bitcoin`] — it only affects xprv serialization
-//!   (always `NetworkKind::Main`, see [`keys_btcx::WalletSeed::from_seed`])
+//!   (always `NetworkKind::Main`, see [`chain_keys::WalletSeed::from_seed`])
 //!   and bdk's own address strings, which are never used. The real chain
 //!   binding is the per-coin genesis-hash checkpoint set at creation and
 //!   checked at load.
@@ -30,7 +30,7 @@
 //!   PoCX's 286-byte headers are handled exactly like everywhere else, and
 //!   stock upstream bdk needs no fork.
 //!
-//! [`ChainParams::header_hash`]: params_btcx::params::ChainParams::header_hash
+//! [`ChainParams::header_hash`]: chain_params::ChainParams::header_hash
 
 // bdk_wallet 3.2 deprecates wallet-held keys (`LoadParams::extract_keys`,
 // `Wallet::sign`) in favour of caller-owned signers. Both still work in 3.x;
@@ -50,18 +50,17 @@ use bitcoin::{
     Amount, BlockHash, FeeRate, OutPoint, Psbt, ScriptBuf, Sequence, Transaction, TxOut, Txid,
 };
 
-use electrum_btcx::{
+use chain_electrum::{
     ElectrumBackend, SendFee, SyncWorker, WalletEntry, WalletHandle, FIRST_SYNC_WAIT,
 };
-use keys_btcx::{DescriptorKind, WalletSeed};
-use params_btcx::params::ChainParams;
-use params_btcx::registry;
+use chain_keys::{DescriptorKind, WalletSeed};
+use chain_params::ChainParams;
 
 /// Electrum-style handout cap: never let more than this many revealed-but-
 /// unused external addresses accumulate. Past the cap, [`wallet_handout_spk`]
 /// recycles the OLDEST unused address instead of revealing further — so a
 /// pathological "clicked Receive 30 times, never got paid" session cannot
-/// open a gap a restore's [`electrum_btcx::STOP_GAP`] scan would miss.
+/// open a gap a restore's [`chain_electrum::STOP_GAP`] scan would miss.
 /// Bitcoin Core solves the same problem with brute width (a 1000-key
 /// keypool); Electrum's cap gets the same guarantee without thousand-query
 /// restores. Reuse only ever means "shown twice", and only past 20
@@ -235,16 +234,8 @@ impl WalletManager {
         let mut conn = Connection::open(&db_path)
             .with_context(|| format!("opening wallet db {}", db_path.display()))?;
 
-        // BTCX derives per-network: mainnet on the registered per-asset coin
-        // type, testnet/regtest on the shared SLIP-44 testnet coin type 1'
-        // (see `registry::btcx_coin_type`). Every other coin keeps its
-        // network-blind registry coin type.
-        let coin_type = if coin_id == registry::BTCX.id {
-            registry::btcx_coin_type(params.network)
-        } else {
-            registry::bip32_coin_type(coin_id)?
-        };
-        let (external, internal) = seed.wallet_descriptors(kind, coin_type)?;
+        // The coin type is part of the chain's definition, per network.
+        let (external, internal) = seed.wallet_descriptors(kind, params.bip32_coin_type)?;
         let genesis = BlockHash::from_str(params.genesis_hash)
             .context("coin genesis hash is not a block hash")?;
 
@@ -1022,7 +1013,7 @@ mod tests {
     use bdk_wallet::chain::{BlockId, CheckPoint, ConfirmationBlockTime, TxUpdate};
     use bdk_wallet::Update;
     use bitcoin::OutPoint;
-    use params_btcx::params::Network;
+    use chain_params::Network;
     use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -1031,7 +1022,7 @@ mod tests {
     fn temp_data_dir() -> PathBuf {
         static N: AtomicU32 = AtomicU32::new(0);
         let dir = std::env::temp_dir().join(format!(
-            "wallet-btcx-{}-{}",
+            "chain-wallet-{}-{}",
             std::process::id(),
             N.fetch_add(1, Ordering::Relaxed)
         ));
@@ -1039,29 +1030,41 @@ mod tests {
         dir
     }
 
+    /// Bitcoin mainnet, so the published BIP-86 vectors apply.
+    const BTC_MAINNET: ChainParams = ChainParams {
+        coin_id: "btc",
+        network: Network::Mainnet,
+        header_format: chain_params::HeaderFormat::Bitcoin,
+        magic: [0xf9, 0xbe, 0xb4, 0xd9],
+        default_p2p_port: 8333,
+        p2pkh_prefix: 0x00,
+        p2sh_prefix: 0x05,
+        wif_prefix: 0x80,
+        bech32_hrp: "bc",
+        genesis_hash: "000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f",
+        target_spacing_secs: 600,
+        min_feerate_sat_kvb: 100,
+        bip32_coin_type: 0,
+    };
+
     fn btc_mainnet() -> &'static ChainParams {
-        registry::get("btc")
-            .expect("built-in btc")
-            .params(Network::Mainnet)
-            .expect("btc mainnet params")
+        &BTC_MAINNET
     }
 
     #[test]
-    fn btcx_open_uses_network_aware_coin_type() {
-        use keys_btcx::COIN_BTCX;
+    fn open_derives_at_the_coin_type_of_the_params() {
+        use params_btcx::COIN_BTCX;
         let seed = WalletSeed::from_mnemonic(TEST_MNEMONIC, "").unwrap();
-        // Opening the BTCX wallet must derive at the per-network coin type:
-        // mainnet on COIN_BTCX, testnet/regtest on the shared 1'.
+        // Opening a wallet must derive at the coin type its params carry.
+        // BTCX is the case where that differs per network: mainnet on
+        // COIN_BTCX, testnet/regtest on the shared 1'.
         for (network, ct) in [
             (Network::Mainnet, COIN_BTCX),
             (Network::Testnet, 1u32),
             (Network::Regtest, 1u32),
         ] {
             let dir = temp_data_dir();
-            let params = registry::get("btcx")
-                .expect("built-in btcx")
-                .params(network)
-                .expect("btcx params");
+            let params = params_btcx::params(network);
             let handle = WalletManager::new(&dir)
                 .open("btcx", params, &seed, DescriptorKind::Bip84)
                 .unwrap();
@@ -1097,7 +1100,7 @@ mod tests {
                 .address
                 .script_pubkey();
             // BIP-86 first receiving address (m/86'/0'/0'/0/0) of the
-            // standard test mnemonic — COIN_BTC = 0, so this is the
+            // standard test mnemonic — coin type 0, so this is the
             // published vector, encoded through OUR params (hrp "bc").
             assert_eq!(
                 spk_to_address(params, &spk).unwrap(),
@@ -1510,7 +1513,7 @@ mod tests {
             "recycles the oldest unused"
         );
         assert!(
-            electrum_btcx::STOP_GAP as usize > MAX_UNUSED_AHEAD,
+            chain_electrum::STOP_GAP as usize > MAX_UNUSED_AHEAD,
             "scan must out-reach the cap"
         );
 
@@ -1559,12 +1562,12 @@ mod tests {
 
         // Fresh store: nothing revealed — the sync side treats this as the
         // full-scan case and the worker has nothing to subscribe yet.
-        assert!(electrum_btcx::revealed_spks(entry).is_empty());
+        assert!(chain_electrum::revealed_spks(entry).is_empty());
 
         entry.wallet.reveal_next_address(KeychainKind::External);
         entry.wallet.reveal_next_address(KeychainKind::External);
         entry.wallet.reveal_next_address(KeychainKind::Internal);
-        let spks = electrum_btcx::revealed_spks(entry);
+        let spks = chain_electrum::revealed_spks(entry);
         assert_eq!(spks.len(), 3, "2 external + 1 internal");
         assert_eq!(
             spks.iter().collect::<std::collections::HashSet<_>>().len(),
