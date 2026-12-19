@@ -78,9 +78,43 @@ pub struct ChainParams {
     /// BIP-32 coin type of this chain's on-chain wallet, on this network:
     /// the wallet account lives at `m/purpose'/bip32_coin_type'/0'`.
     pub bip32_coin_type: u32,
+    /// Smallest output value (in base units) this chain's nodes relay, on
+    /// top of the per-script dust rule. 0 = the per-script rule only. Some
+    /// chains set a flat floor far above it (Dogecoin-family nodes: 0.01
+    /// coin) and reject or penalize outputs below.
+    pub dust_floor_sat: u64,
 }
 
 impl ChainParams {
+    /// The dust threshold for an output paying `script` on this chain: the
+    /// per-script rule, raised to the chain's [`Self::dust_floor_sat`].
+    pub fn dust_for(&self, script: &bitcoin::Script) -> u64 {
+        script.minimal_non_dust().to_sat().max(self.dust_floor_sat)
+    }
+
+    /// `true` if this chain has SegWit addresses (a bech32 HRP). A chain with
+    /// an empty HRP is base58-only.
+    pub fn has_segwit_addresses(&self) -> bool {
+        !self.bech32_hrp.is_empty()
+    }
+
+    /// Base58check legacy P2SH address (`p2sh_prefix || hash160(script)`)
+    /// for a redeem script.
+    pub fn p2sh_address(&self, redeem_script: &ScriptBuf) -> String {
+        let mut payload = Vec::with_capacity(21);
+        payload.push(self.p2sh_prefix);
+        payload.extend_from_slice(redeem_script.script_hash().as_byte_array());
+        bitcoin::base58::encode_check(&payload)
+    }
+
+    /// Base58check legacy P2PKH address (`p2pkh_prefix || hash160(pubkey)`).
+    pub fn p2pkh_address(&self, pubkey_hash: &PubkeyHash) -> String {
+        let mut payload = Vec::with_capacity(21);
+        payload.push(self.p2pkh_prefix);
+        payload.extend_from_slice(pubkey_hash.as_byte_array());
+        bitcoin::base58::encode_check(&payload)
+    }
+
     /// bech32 (witness v0) address for a segwit script pubkey program.
     ///
     /// The `bitcoin` crate's `Address` type only knows the bc/tb/bcrt HRPs,
@@ -165,6 +199,17 @@ impl ChainParams {
     /// not a legacy address, and is reported as such; only strings that are
     /// not bech32 at all fall through to the base58 path.
     pub fn parse_address(&self, address: &str) -> Result<ScriptBuf> {
+        // A chain without SegWit addresses (empty HRP) accepts base58 only —
+        // a bech32 string can never be a valid destination there.
+        if !self.has_segwit_addresses() {
+            return self.parse_base58_address(address).with_context(|| {
+                format!(
+                    "not a valid {} {:?} address: {address} (this chain has no SegWit \
+                     addresses; use a legacy base58 address)",
+                    self.coin_id, self.network
+                )
+            });
+        }
         let (hrp, version, program) = match bech32::segwit::decode(address) {
             Ok(decoded) => decoded,
             Err(bech32_err) => {
@@ -241,6 +286,7 @@ mod tests {
         target_spacing_secs: 120,
         min_feerate_sat_kvb: 100,
         bip32_coin_type: 0x504F_4358,
+        dust_floor_sat: 0,
     };
 
     const BTCX_REGTEST: ChainParams = ChainParams {
@@ -257,6 +303,7 @@ mod tests {
         target_spacing_secs: 120,
         min_feerate_sat_kvb: 100,
         bip32_coin_type: 1,
+        dust_floor_sat: 0,
     };
 
     const BTC_MAINNET: ChainParams = ChainParams {
@@ -273,6 +320,7 @@ mod tests {
         target_spacing_secs: 600,
         min_feerate_sat_kvb: 100,
         bip32_coin_type: 0,
+        dust_floor_sat: 0,
     };
 
     const BTC_TESTNET: ChainParams = ChainParams {
@@ -289,6 +337,7 @@ mod tests {
         target_spacing_secs: 600,
         min_feerate_sat_kvb: 100,
         bip32_coin_type: 0,
+        dust_floor_sat: 0,
     };
 
     const BTC_REGTEST: ChainParams = ChainParams {
@@ -305,6 +354,7 @@ mod tests {
         target_spacing_secs: 600,
         min_feerate_sat_kvb: 100,
         bip32_coin_type: 0,
+        dust_floor_sat: 0,
     };
 
     /// Raw genesis headers captured from the actual regtest nodes
@@ -441,5 +491,54 @@ mod tests {
             .unwrap();
         let err = BTC_REGTEST.parse_address(&addr).unwrap_err();
         assert!(err.to_string().contains("HRP"), "{err:#}");
+    }
+
+    /// A base58-only chain (no SegWit addresses): empty HRP.
+    const LEGACY_ONLY: ChainParams = ChainParams {
+        coin_id: "legacy",
+        p2pkh_prefix: 0x1e,
+        p2sh_prefix: 0x16,
+        bech32_hrp: "",
+        dust_floor_sat: 1_000_000,
+        ..BTCX_MAINNET
+    };
+
+    #[test]
+    fn legacy_addresses_round_trip() {
+        let pkh = PubkeyHash::from_byte_array([7u8; 20]);
+        let script = ScriptBuf::from_bytes(vec![0x51]);
+        for chain in [&BTCX_MAINNET, &LEGACY_ONLY] {
+            let p2pkh = chain.p2pkh_address(&pkh);
+            assert_eq!(
+                chain.parse_address(&p2pkh).unwrap(),
+                ScriptBuf::new_p2pkh(&pkh)
+            );
+            let p2sh = chain.p2sh_address(&script);
+            assert_eq!(
+                chain.parse_address(&p2sh).unwrap(),
+                ScriptBuf::new_p2sh(&script.script_hash())
+            );
+        }
+        // Another chain's version bytes are refused.
+        let foreign = LEGACY_ONLY.p2pkh_address(&pkh);
+        assert!(BTCX_MAINNET.parse_address(&foreign).is_err());
+    }
+
+    #[test]
+    fn chain_without_segwit_addresses_is_base58_only() {
+        assert!(BTCX_MAINNET.has_segwit_addresses());
+        assert!(!LEGACY_ONLY.has_segwit_addresses());
+        let bech32 = BTCX_MAINNET
+            .p2wsh_address(&ScriptBuf::from_bytes(vec![0x51]))
+            .unwrap();
+        let err = LEGACY_ONLY.parse_address(&bech32).unwrap_err();
+        assert!(format!("{err:#}").contains("no SegWit"), "{err:#}");
+    }
+
+    #[test]
+    fn dust_floor_raises_the_per_script_rule() {
+        let spk = ScriptBuf::new_p2pkh(&PubkeyHash::from_byte_array([7u8; 20]));
+        assert_eq!(BTCX_MAINNET.dust_for(&spk), spk.minimal_non_dust().to_sat());
+        assert_eq!(LEGACY_ONLY.dust_for(&spk), 1_000_000);
     }
 }

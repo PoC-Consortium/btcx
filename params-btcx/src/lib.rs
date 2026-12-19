@@ -57,6 +57,7 @@ pub const BTCX_MAINNET: ChainParams = ChainParams {
     target_spacing_secs: 120,
     min_feerate_sat_kvb: 100,
     bip32_coin_type: btcx_coin_type(Network::Mainnet),
+    dust_floor_sat: 0,
 };
 
 pub const BTCX_TESTNET: ChainParams = ChainParams {
@@ -73,6 +74,7 @@ pub const BTCX_TESTNET: ChainParams = ChainParams {
     target_spacing_secs: 120,
     min_feerate_sat_kvb: 100,
     bip32_coin_type: btcx_coin_type(Network::Testnet),
+    dust_floor_sat: 0,
 };
 
 pub const BTCX_REGTEST: ChainParams = ChainParams {
@@ -89,6 +91,7 @@ pub const BTCX_REGTEST: ChainParams = ChainParams {
     target_spacing_secs: 120,
     min_feerate_sat_kvb: 100,
     bip32_coin_type: btcx_coin_type(Network::Regtest),
+    dust_floor_sat: 0,
 };
 
 #[cfg(test)]
